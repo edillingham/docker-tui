@@ -2,6 +2,8 @@
 
 A terminal dashboard for managing Docker containers, images, volumes, networks, contexts, and Compose projects.
 
+![Docker TUI Containers view with fictional sample data](docs/dashboard.png)
+
 ## Run
 
 Use Python 3.9 or newer and the Docker CLI in a terminal with curses support. The selected Docker context must be reachable. The Stacks view also requires the Docker Compose CLI plugin.
