@@ -6,7 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .clipboard import copy_to_clipboard
-from .docker import CONTEXTS, STACKS, VIEWS, docker, inventory
+from .docker import CONTEXTS, STACKS, VIEWS, CommandOutput, docker, inventory
 from .formatting import detail_value
 from .render import draw as draw_dashboard
 
@@ -77,24 +77,56 @@ class Dashboard:
                         self.error = str(error)
                     self.refresh_at = now + 5
         if self.action_job:
-            title, show_output, layout, future = self.action_job
-            if future.done():
-                self.action_job = None
-                try:
-                    output, stderr = future.result()
-                    self.status = f"{title} completed"
-                    if show_output:
-                        body = "\n".join(part.rstrip() for part in (output, stderr) if part)
-                        self.open_viewer(title, body, layout)
-                    self.refresh_at = 0
-                except RuntimeError as error:
-                    self.status = f"{title} failed"
-                    self.open_viewer(self.status, str(error))
+            self.poll_action()
         if not self.refresh_job and now >= self.refresh_at:
             self.refresh_job = key, self.worker.submit(inventory, self.context, self.view)
 
+    def poll_action(self):
+        title, show_output, layout, progress, future = self.action_job
+        finished = future.done()
+        showing_progress = progress is not None and self.viewer and self.viewer[1] is progress.lines
+        follow = showing_progress and self.viewer_top >= self.viewer_bottom()
+        if progress is not None:
+            progress.update(finished)
+            if follow:
+                self.viewer_top = self.viewer_bottom()
+        if not finished:
+            return
+
+        self.action_job = None
+        try:
+            output, stderr = future.result()
+            self.status = f"{title} completed"
+            if show_output:
+                body = "\n".join(part.rstrip() for part in (output, stderr) if part)
+                self.open_viewer(title, body, layout)
+            self.refresh_at = 0
+        except RuntimeError as error:
+            self.status = f"{title} failed"
+            if progress is None:
+                self.open_viewer(self.status, str(error))
+            else:
+                progress.lines.append(str(error))
+                if not showing_progress:
+                    self.show_progress(progress)
+        if showing_progress:
+            self.viewer = self.status, progress.lines, None
+            if follow:
+                self.viewer_top = self.viewer_bottom()
+
+    def viewer_bottom(self):
+        page = max(1, self.screen.getmaxyx()[0] - 6)
+        return max(0, len(self.viewer[1]) - page)
+
+    def show_progress(self, progress):
+        self.show_viewer(self.status, progress.lines)
+        self.viewer_top = self.viewer_bottom()
+
     def open_viewer(self, title, body, layout=None):
-        self.viewer = title, (body or "(no output)").split("\n"), layout
+        self.show_viewer(title, (body or "(no output)").split("\n"), layout)
+
+    def show_viewer(self, title, lines, layout=None):
+        self.viewer = title, lines, layout
         self.viewer_top = self.viewer_left = 0
         self.detail_selection = None
         self.copied_value = None
@@ -103,12 +135,24 @@ class Dashboard:
         copy_to_clipboard(value)
         self.copied_value = value
 
-    def action(self, title, command, show_output=False, layout=None):
+    def action(self, title, command, show_output=False, layout=None, *, timeout=60, live=False):
+        progress = CommandOutput() if live else None
         self.status = f"{title} in progress…"
-        self.action_job = title, show_output, layout, self.worker.submit(docker, self.context, *command)
+        future = self.worker.submit(docker, self.context, *command, timeout=timeout,
+                                    output=progress.file if progress is not None else None)
+        self.action_job = title, show_output, layout, progress, future
+        if progress is not None:
+            self.show_progress(progress)
 
-    def ask(self, label, callback, value=""):
-        self.prompt = [label, callback, value]
+    def ask(self, label, callback, value="", *, instructions="Enter Submit   Esc Cancel"):
+        self.prompt = [label, callback, value, instructions]
+
+    def confirm_removal(self, title, command):
+        def submit(answer):
+            if answer == "yes":
+                self.action(title, command)
+
+        self.ask(f"{title}?", submit, instructions="Type yes and press Enter   Esc Cancel")
 
     def stack_action(self, key, row):
         name = row["Name"]
@@ -128,12 +172,14 @@ class Dashboard:
                                  f"Project {name} requires its Compose files on this machine.\n\n{files}")
                 return
             config = tuple(arg for path in paths for arg in ("--file", path))
-            args = ("compose", "--project-name", name, *config, *command)
+            compose = ("compose", "--project-name", name, *config)
             if key == "d":
-                self.ask(f"Bring down {name}? Type yes",
-                         lambda answer: self.action(f"Down {name}", args) if answer == "yes" else None)
+                self.confirm_removal(f"{title} stack {name}", (*compose, "--profile", "*", *command))
+            elif key == "b":
+                rebuild = (*compose, "--profile", "*", "--ansi", "never", "--progress", "plain", *command)
+                self.action(f"{title} stack {name}", rebuild, timeout=1800, live=True)
             else:
-                self.action(f"{title} {name}", args, key == "l")
+                self.action(f"{title} {name}", (*compose, *command), key == "l")
             return
 
     def deploy_stack(self, value):
@@ -173,9 +219,8 @@ class Dashboard:
             for shortcut, title, command in self.view.actions:
                 if key == shortcut:
                     if key == "d":
-                        self.ask(f"Remove {name}? Type yes",
-                                 lambda answer: self.action(f"Remove {name}", (*command, "--", target))
-                                 if answer == "yes" else None)
+                        label = f"container {name}" if self.tab == 0 else name
+                        self.confirm_removal(f"{title} {label}", (*command, "--", target))
                     else:
                         self.action(f"{title} {name}", (*command, "--", target), key == "l")
                     break
@@ -184,7 +229,7 @@ class Dashboard:
         if key == curses.KEY_MOUSE:
             return self.handle_mouse()
         if self.prompt and not self.viewer:
-            label, callback, value = self.prompt
+            _, callback, value, _ = self.prompt
             if key == "\x1b":
                 self.prompt = None
             elif key in ("\n", "\r", curses.KEY_ENTER):
@@ -205,7 +250,9 @@ class Dashboard:
             elif key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
                 step = {curses.KEY_UP: -1, curses.KEY_DOWN: 1,
                         curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page}[key]
-                self.viewer_top = max(0, min(self.viewer_top + step, len(self.viewer[1]) - page))
+                self.viewer_top = max(0, min(self.viewer_top + step, self.viewer_bottom()))
+            elif key == curses.KEY_END:
+                self.viewer_top = self.viewer_bottom()
             elif key in (curses.KEY_LEFT, curses.KEY_RIGHT):
                 self.viewer_left = max(0, self.viewer_left + (8 if key == curses.KEY_RIGHT else -8))
             return True
@@ -238,6 +285,8 @@ class Dashboard:
             self.open_viewer("Keyboard shortcuts", HELP)
         elif key == "\n" and self.error:
             self.open_viewer("Docker error", self.error)
+        elif key == "b" and self.view is STACKS and self.action_job and self.action_job[3] is not None:
+            self.show_progress(self.action_job[3])
         elif not self.action_job and not self.error:
             if key == "n" and self.view is STACKS:
                 self.ask("Compose file to deploy", self.deploy_stack)
@@ -328,8 +377,11 @@ Containers     s start · t stop · e restart · l last 200 log lines
 Images         p pull · u run detached with default image settings
 Volumes        n create
 Networks       n create using Docker's default driver
-Stacks         n deploy · Enter containers · s start · t stop · e restart · l logs · d down
-d              Remove selected resource after confirmation
+Stacks         n deploy · b rebuild images and recreate services in all profiles
+               Rebuild output follows live · scroll to review · End jumps to latest
+               Enter containers · s start · t stop · e restart · l logs
+d              Delete the selected container, stack, or other removable resource
+               Type yes and press Enter to confirm, or press Esc to cancel
 Mouse          Click a view or row · double-click a row to open · scroll wheel moves selection
                Click a table cell and press c to copy it, or right-click it
                Click a detail value and press c to copy it, or right-click it

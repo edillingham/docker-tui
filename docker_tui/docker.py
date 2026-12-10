@@ -3,6 +3,8 @@
 import json
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 @dataclass(frozen=True)
@@ -19,9 +21,9 @@ VIEWS = (
         ("NAME", "Names", 26), ("STATUS", "Status", 25),
         ("IMAGE", "Image", 24), ("PROJECT", "Project", 18), ("PORTS", "Ports", 24),
     ), "ID", (
+        ("d", "Delete", ("container", "rm", "--force")),
         ("s", "Start", ("start",)), ("t", "Stop", ("stop",)),
         ("e", "Restart", ("restart",)), ("l", "Logs", ("logs", "--tail", "200")),
-        ("d", "Remove", ("rm",)),
     )),
     View("Images", ("image", "ls"), (
         ("REPOSITORY", "Repository", 36), ("TAG", "Tag", 16),
@@ -42,26 +44,49 @@ VIEWS = (
         ("PROJECT", "Name", 26), ("STATUS", "Status", 24),
         ("COMPOSE FILES", "ConfigFiles", 50),
     ), "Name", (
+        ("b", "Rebuild", ("up", "--detach", "--build", "--force-recreate")),
+        ("d", "Delete", ("down", "--remove-orphans")),
         ("s", "Start", ("start",)), ("t", "Stop", ("stop",)),
         ("e", "Restart", ("restart",)), ("l", "Logs", ("logs", "--tail", "200", "--no-color")),
-        ("d", "Down", ("down",)),
     )),
 )
 CONTEXTS, STACKS = VIEWS[4:]
 
 
-def docker(context, *args):
+class CommandOutput:
+    def __init__(self):
+        self.directory = TemporaryDirectory()
+        path = Path(self.directory.name, "output")
+        self.file = path.open("wb")
+        self.reader = path.open("rb")
+        self.lines = []
+        self.partial_line = b""
+
+    def update(self, finished):
+        chunk = self.reader.read(-1 if finished else 65536)
+        *lines, self.partial_line = (self.partial_line + chunk).split(b"\n")
+        if finished:
+            if self.partial_line:
+                lines.append(self.partial_line)
+            self.file.close()
+            self.reader.close()
+            self.directory.cleanup()
+        self.lines.extend(line.decode(errors="replace").rstrip("\r") for line in lines)
+
+
+def docker(context, *args, timeout=60, output=None):
     command = ["docker"]
     if context:
         command.extend(("--context", context))
     command.extend(args)
+    stdout, stderr = (subprocess.PIPE, subprocess.PIPE) if output is None else (output, subprocess.STDOUT)
     try:
-        result = subprocess.run(command, capture_output=True, text=True,
-                                errors="replace", timeout=60)
+        result = subprocess.run(command, stdout=stdout, stderr=stderr, text=True,
+                                errors="replace", timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(str(error)) from error
     if result.returncode:
-        raise RuntimeError((result.stderr or result.stdout).strip() or
+        raise RuntimeError((result.stderr or result.stdout or "").strip() or
                            f"Docker exited with status {result.returncode}")
     return result.stdout, result.stderr
 

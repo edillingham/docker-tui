@@ -39,7 +39,7 @@ def draw(dashboard):
         for index, line in enumerate(visible, dashboard.viewer_top):
             style = selected if dashboard.detail_selection and dashboard.detail_selection[0] == index else 0
             put(4 + index - dashboard.viewer_top, 2, line.expandtabs(4)[dashboard.viewer_left:], style)
-        put(height - 2, 2, "Click Select  c Copy  Esc Back", accent)
+        put(height - 2, 2, "Click Select  c Copy  End Bottom  Esc Back", accent)
         draw_copy_status()
         dashboard.mouse_targets.append((height - 2, 2, width - 1, "key", "\x1b"))
         screen.refresh()
@@ -110,9 +110,9 @@ def draw(dashboard):
         put(7, left, message)
 
     if dashboard.prompt:
-        label, _, value = dashboard.prompt
+        label, _, value, instructions = dashboard.prompt
         put(height - 2, 2, f"{label}  ›  {value[-max(1, width - len(label) - 10):]}▏", accent)
-        put(height - 1, 2, "Enter Submit   Esc Cancel")
+        put(height - 1, 2, instructions)
     else:
         extras = {1: "p Pull  u Run  ", 2: "n Create  ", 3: "n Create  ", 5: "n Deploy  "}.get(dashboard.tab, "")
         actions = "  ".join(f"{key} {title}" for key, title, _ in dashboard.view.actions)
